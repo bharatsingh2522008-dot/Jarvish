@@ -1,0 +1,393 @@
+name: Build Jarvis APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          set -e
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'jarvis'
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.example.jarvis'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.jarvis'
+                  minSdk 30
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+              }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+          mkdir -p src/main
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application android:label="Jarvis" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".JarvisService" android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          EOF
+          mkdir -p src/main/java/com/example/jarvis
+          cat > src/main/java/com/example/jarvis/MainActivity.java <<'EOF'
+          package com.example.jarvis;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  SharedPreferences prefs = getSharedPreferences("jarvis", MODE_PRIVATE);
+
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 160, 48, 48);
+
+                  TextView info = new TextView(this);
+                  info.setText("Gemini API key daalo, phir Start dabao");
+                  box.addView(info);
+
+                  EditText key = new EditText(this);
+                  key.setSingleLine(true);
+                  key.setText(prefs.getString("key", ""));
+                  box.addView(key);
+
+                  addButton(box, "Start Jarvis", () -> {
+                      prefs.edit().putString("key", key.getText().toString().trim()).apply();
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          Toast.makeText(this, "Mic permission do", Toast.LENGTH_LONG).show();
+                          askPermissions();
+                          return;
+                      }
+                      startForegroundService(new Intent(this, JarvisService.class));
+                  });
+                  addButton(box, "Stop", () -> stopService(new Intent(this, JarvisService.class)));
+                  addButton(box, "Dusre apps ke upar permission", () -> startActivity(new Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+
+                  setContentView(box);
+                  askPermissions();
+              }
+
+              private void askPermissions() {
+                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                          "android.permission.POST_NOTIFICATIONS"}, 1);
+              }
+
+              private void addButton(LinearLayout box, String label, Runnable action) {
+                  Button button = new Button(this);
+                  button.setText(label);
+                  button.setOnClickListener(v -> action.run());
+                  box.addView(button);
+              }
+          }
+          EOF
+          mkdir -p src/main/java/com/example/jarvis
+          cat > src/main/java/com/example/jarvis/JarvisService.java <<'EOF'
+          package com.example.jarvis;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.RecognitionListener;
+          import org.vosk.android.SpeechService;
+          import org.vosk.android.StorageService;
+
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Date;
+          import java.util.Locale;
+          import java.util.Scanner;
+
+          public class JarvisService extends Service implements RecognitionListener {
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private Model model;
+              private SpeechService wake;
+              private SpeechRecognizer command;
+              private TextToSpeech tts;
+              private Runnable afterSpeech;
+              private boolean started;
+              private boolean destroyed;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  NotificationChannel channel = new NotificationChannel(
+                          "jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW);
+                  getSystemService(NotificationManager.class).createNotificationChannel(channel);
+                  Notification note = new Notification.Builder(this, "jarvis")
+                          .setContentTitle("Jarvis sun raha hai")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .build();
+                  startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+
+                  if (started) return START_NOT_STICKY;
+                  started = true;
+
+                  tts = new TextToSpeech(this, status -> tts.setLanguage(new Locale("hi", "IN")));
+                  tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                      @Override public void onStart(String id) {}
+                      @Override public void onDone(String id) { speechFinished(); }
+                      @Override public void onError(String id) { speechFinished(); }
+                  });
+
+                  StorageService.unpack(this, "model-en-in", "model", loaded -> {
+                      model = loaded;
+                      say("जार्विस तैयार है", this::startWake);
+                  }, error -> stopSelf());
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  destroyed = true;
+                  main.removeCallbacksAndMessages(null);
+                  stopWake();
+                  if (command != null) command.destroy();
+                  if (tts != null) tts.shutdown();
+                  super.onDestroy();
+              }
+
+              private void startWake() {
+                  if (destroyed || wake != null) return;
+                  try {
+                      Recognizer recognizer = new Recognizer(model, 16000f, "[\"jarvis\", \"[unk]\"]");
+                      wake = new SpeechService(recognizer, 16000f);
+                      wake.startListening(this);
+                  } catch (Exception e) {
+                      stopSelf();
+                  }
+              }
+
+              private void stopWake() {
+                  if (wake == null) return;
+                  wake.stop();
+                  wake.shutdown();
+                  wake = null;
+              }
+
+              @Override
+              public void onResult(String json) {
+                  if (wake != null && json.contains("jarvis")) {
+                      stopWake();
+                      say("जी सर", this::listenCommand);
+                  }
+              }
+
+              @Override public void onPartialResult(String json) {}
+              @Override public void onFinalResult(String json) {}
+              @Override public void onError(Exception e) { stopWake(); main.postDelayed(this::startWake, 2000); }
+              @Override public void onTimeout() {}
+
+              private void say(String text, Runnable after) {
+                  if (destroyed) return;
+                  afterSpeech = after;
+                  if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis") == TextToSpeech.ERROR) {
+                      main.postDelayed(this::speechFinished, 1000);
+                  }
+              }
+
+              private void speechFinished() {
+                  main.post(() -> {
+                      Runnable next = afterSpeech;
+                      afterSpeech = null;
+                      if (next != null && !destroyed) next.run();
+                  });
+              }
+
+              private void listenCommand() {
+                  if (command != null) command.destroy();
+                  command = SpeechRecognizer.createSpeechRecognizer(this);
+                  command.setRecognitionListener(new android.speech.RecognitionListener() {
+                      @Override public void onResults(Bundle results) {
+                          ArrayList<String> heard = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                          if (heard == null || heard.isEmpty()) startWake();
+                          else handle(heard.get(0));
+                      }
+                      @Override public void onError(int error) { startWake(); }
+                      @Override public void onReadyForSpeech(Bundle params) {}
+                      @Override public void onBeginningOfSpeech() {}
+                      @Override public void onRmsChanged(float rms) {}
+                      @Override public void onBufferReceived(byte[] buffer) {}
+                      @Override public void onEndOfSpeech() {}
+                      @Override public void onPartialResults(Bundle partial) {}
+                      @Override public void onEvent(int type, Bundle params) {}
+                  });
+                  command.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN"));
+              }
+
+              private static boolean has(String text, String... words) {
+                  for (String word : words) if (text.contains(word)) return true;
+                  return false;
+              }
+
+              private void handle(String heard) {
+                  String text = heard.toLowerCase(Locale.ROOT);
+                  boolean open = has(text, "खोल", "चला", "open");
+                  if (open && has(text, "youtube", "यूट्यूब")) open("https://youtube.com", "यूट्यूब खोल रहा हूँ");
+                  else if (open && has(text, "whatsapp", "व्हाट्सएप", "व्हाट्सऐप")) open("https://wa.me/", "व्हाट्सएप खोल रहा हूँ");
+                  else if (open && has(text, "google", "गूगल")) open("https://google.com", "गूगल खोल रहा हूँ");
+                  else if (has(text, "कितने बजे", "टाइम क्या", "समय क्या"))
+                      say("अभी " + new SimpleDateFormat("h:mm", Locale.US).format(new Date()) + " बजे हैं", this::startWake);
+                  else if (has(text, "बंद हो जाओ")) say("अलविदा", this::stopSelf);
+                  else askAi(heard);
+              }
+
+              private void open(String url, String reply) {
+                  if (!Settings.canDrawOverlays(this)) {
+                      say("पहले दूसरे ऐप्स के ऊपर दिखने की अनुमति दीजिए", this::startWake);
+                      return;
+                  }
+                  try {
+                      startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      say(reply, this::startWake);
+                  } catch (Exception e) {
+                      say("मैं इसे खोल नहीं पाया", this::startWake);
+                  }
+              }
+
+              private void askAi(String question) {
+                  String key = getSharedPreferences("jarvis", MODE_PRIVATE).getString("key", "");
+                  new Thread(() -> {
+                      String answer;
+                      try {
+                          answer = gemini(key, question);
+                      } catch (Exception e) {
+                          answer = "इंटरनेट में दिक्कत है";
+                      }
+                      String reply = answer;
+                      main.post(() -> say(reply, this::startWake));
+                  }).start();
+              }
+
+              private static String gemini(String key, String question) throws Exception {
+                  JSONObject system = new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text",
+                          "You are Jarvis, a voice assistant. Reply in Hindi in at most three short sentences, without markdown.")));
+                  JSONObject user = new JSONObject().put("parts",
+                          new JSONArray().put(new JSONObject().put("text", question)));
+                  JSONObject body = new JSONObject().put("system_instruction", system)
+                          .put("contents", new JSONArray().put(user));
+
+                  HttpURLConnection http = (HttpURLConnection) new URL(
+                          "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent")
+                          .openConnection();
+                  http.setConnectTimeout(15000);
+                  http.setReadTimeout(30000);
+                  http.setRequestMethod("POST");
+                  http.setDoOutput(true);
+                  http.setRequestProperty("Content-Type", "application/json");
+                  http.setRequestProperty("x-goog-api-key", key);
+                  try (OutputStream out = http.getOutputStream()) {
+                      out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+                  int code = http.getResponseCode();
+                  if (code == 429) return "आज की फ्री लिमिट या स्पीड लिमिट पूरी हो गई है";
+                  if (code != 200) return "ए आई से जवाब नहीं मिला। एरर " + code + "। अपनी की जाँचिए";
+                  try (InputStream in = http.getInputStream();
+                       Scanner scanner = new Scanner(in, "UTF-8").useDelimiter("\\A")) {
+                      JSONArray parts = new JSONObject(scanner.next()).getJSONArray("candidates")
+                              .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                      StringBuilder text = new StringBuilder();
+                      for (int i = 0; i < parts.length(); i++) text.append(parts.getJSONObject(i).optString("text"));
+                      return text.toString().replace("*", "");
+                  }
+              }
+          }
+          EOF
+          curl -fsSL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q model.zip
+          mkdir -p src/main/assets
+          mv vosk-model-small-en-in-0.4 src/main/assets/model-en-in
+          echo jarvis-1 > src/main/assets/model-en-in/uuid
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" build/outputs/apk/debug/jarvis-debug.apk --repo "$GITHUB_REPOSITORY" --title "Jarvis ${{ github.run_number }}"
